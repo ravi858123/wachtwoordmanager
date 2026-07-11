@@ -1,0 +1,178 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main, master ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Xmx2g"
+
+jobs:
+  # ─────────────────────────────────────────────
+  #  1. Build (altijd)
+  # ─────────────────────────────────────────────
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    outputs:
+      versie: ${{ steps.versie.outputs.naam }}
+      apk-naam: ${{ steps.versie.outputs.apk_naam }}
+
+    steps:
+      - name: Checkout broncode
+        uses: actions/checkout@v4
+
+      - name: Stel JDK 17 in
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Download gradle-wrapper.jar
+        run: |
+          GRADLE_VERSION=$(grep distributionUrl gradle/wrapper/gradle-wrapper.properties \
+            | grep -oP '\d+\.\d+(\.\d+)?(?=-bin)')
+          echo "📦 Gradle versie: $GRADLE_VERSION"
+          curl -fsSL -o gradle/wrapper/gradle-wrapper.jar \
+            "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VERSION}.0/gradle/wrapper/gradle-wrapper.jar" \
+          || curl -fsSL -o gradle/wrapper/gradle-wrapper.jar \
+            "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VERSION}/gradle/wrapper/gradle-wrapper.jar"
+
+      - name: Maak gradlew uitvoerbaar
+        run: chmod +x gradlew
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Lint controle
+        run: ./gradlew lintDebug
+        continue-on-error: true
+
+      - name: Upload lint-rapport
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lint-rapport
+          path: app/build/reports/lint-results-debug.html
+          retention-days: 7
+
+      - name: Compileer debug-APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Lees versienaam + hernoem APK
+        id: versie
+        run: |
+          NAAM=$(grep versionName app/build.gradle | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          CODE=$(grep versionCode app/build.gradle | head -1 | grep -oP '\d+')
+          TAG=${GITHUB_REF#refs/tags/}
+          # Bij een tag: gebruik de tag als naam, anders de versienaam
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            APK_NAAM="wachtwoordmanager-${TAG}.apk"
+          else
+            APK_NAAM="wachtwoordmanager-v${NAAM}-debug.apk"
+          fi
+          mv app/build/outputs/apk/debug/app-debug.apk \
+             app/build/outputs/apk/debug/${APK_NAAM}
+          echo "naam=$NAAM"        >> $GITHUB_OUTPUT
+          echo "apk_naam=$APK_NAAM" >> $GITHUB_OUTPUT
+          echo "📱 Versie: $NAAM (code: $CODE) → $APK_NAAM"
+          echo "📏 Grootte: $(du -sh app/build/outputs/apk/debug/${APK_NAAM} | cut -f1)"
+
+      - name: Upload APK als artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.versie.outputs.apk_naam }}
+          path: app/build/outputs/apk/debug/${{ steps.versie.outputs.apk_naam }}
+          retention-days: 30
+
+  # ─────────────────────────────────────────────
+  #  2. Release (alleen bij een v* tag)
+  # ─────────────────────────────────────────────
+  release:
+    name: Maak GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    permissions:
+      contents: write
+
+    steps:
+      # Download de APK die job 1 heeft gebouwd
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.apk-naam }}
+          path: apk/
+
+      - name: Controleer APK
+        run: |
+          echo "=== APK klaar voor release ==="
+          ls -lh apk/
+          echo "📏 Grootte: $(du -sh apk/*.apk | cut -f1)"
+
+      - name: Genereer changelog
+        id: changelog
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: tags } = await github.rest.repos.listTags({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 2
+            });
+            let log = '';
+            if (tags.length >= 2) {
+              const { data: compare } = await github.rest.repos.compareCommits({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                base: tags[1].name,
+                head: tags[0].name
+              });
+              log = compare.commits
+                .filter(c => !c.commit.message.startsWith('Merge'))
+                .map(c => `- ${c.commit.message.split('\n')[0]}`)
+                .join('\n');
+            }
+            core.setOutput('log', log || '- Eerste release');
+
+      - name: Publiceer GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Wachtwoordmanager ${{ github.ref_name }}"
+          body: |
+            ## 📦 Wachtwoordmanager ${{ github.ref_name }}
+
+            ### Wijzigingen
+            ${{ steps.changelog.outputs.log }}
+
+            ---
+
+            ### Installeren op Android
+            1. **Download** de APK hieronder (klik op de bestandsnaam)
+            2. **Stuur naar je telefoon** via USB, WhatsApp of e-mail
+            3. **Open de APK** op je telefoon
+            4. Als Android blokkeert: *Instellingen → Apps → Speciale toegang → Onbekende apps* → aanzetten
+            5. **Installeer** en open de app
+
+            > 💡 Bij een update hoef je de app niet te verwijderen — gewoon opnieuw installeren.
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+          files: apk/*.apk
