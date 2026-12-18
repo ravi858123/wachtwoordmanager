@@ -1,4 +1,4 @@
-# Wachtwoordmanager
+# Wachtwoordmanage
 
 Android-app voor het lokaal en versleuteld bijhouden van wachtwoorden. Alles blijft op het toestel zelf, er gaat niets naar een server.
 
